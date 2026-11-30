@@ -10,6 +10,7 @@
 const MODULE_NAME = 'openrouterServiceTier';
 const LOG_PREFIX = '[OpenRouter Service Tier]';
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const LOOKUP_TIMEOUT_MS = 5000;
 
 const TIERS = Object.freeze({
     flex: 'Flex',
@@ -29,8 +30,13 @@ const DEFAULT_SETTINGS = Object.freeze({
  * @property {string|null} service_tier "flex", "priority", "ultrafast", or null for standard
  */
 
-/** @type {Map<string, {at: number, promise: Promise<OpenRouterEndpoint[]|null>}>} */
+/**
+ * Last successful lookup per model. Kept after it expires, as a fallback when a refresh fails.
+ * @type {Map<string, {at: number, endpoints: OpenRouterEndpoint[]}>}
+ */
 const endpointCache = new Map();
+/** @type {Map<string, Promise<OpenRouterEndpoint[]|null>>} */
+const pendingLookups = new Map();
 let statusRequestId = 0;
 
 function getSettings() {
@@ -51,9 +57,33 @@ function getSettings() {
 }
 
 /**
- * Fetches the endpoints of an OpenRouter model. Results are cached for a few minutes.
+ * Fetches the endpoints of an OpenRouter model from its public API.
+ * @param {string} model OpenRouter model ID
+ * @returns {Promise<OpenRouterEndpoint[]|null>} Endpoints, or null if the lookup failed or timed out
+ */
+async function fetchModelEndpoints(model) {
+    try {
+        const response = await fetch(`https://openrouter.ai/api/v1/models/${model}/endpoints`, {
+            headers: { 'Accept': 'application/json' },
+            signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
+        });
+        if (!response.ok) {
+            console.warn(LOG_PREFIX, `Endpoint lookup for ${model} failed: HTTP ${response.status}`);
+            return null;
+        }
+        const data = await response.json();
+        return Array.isArray(data?.data?.endpoints) ? data.data.endpoints : null;
+    } catch (error) {
+        console.warn(LOG_PREFIX, `Endpoint lookup for ${model} failed`, error);
+        return null;
+    }
+}
+
+/**
+ * Gets the endpoints of an OpenRouter model, cached for a few minutes. If a refresh fails,
+ * the last successful result is used, however old.
  * @param {string} model OpenRouter model ID, e.g. "openai/gpt-5-mini"
- * @returns {Promise<OpenRouterEndpoint[]|null>} Endpoints, or null if they could not be fetched
+ * @returns {Promise<OpenRouterEndpoint[]|null>} Endpoints, or null if they were never fetched successfully
  */
 async function getModelEndpoints(model) {
     if (typeof model !== 'string' || !model.includes('/')) {
@@ -62,38 +92,38 @@ async function getModelEndpoints(model) {
 
     const cached = endpointCache.get(model);
     if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-        return cached.promise;
+        return cached.endpoints;
     }
 
-    const promise = fetch(`https://openrouter.ai/api/v1/models/${model}/endpoints`, { headers: { 'Accept': 'application/json' } })
-        .then(response => response.ok ? response.json() : null)
-        .then(data => Array.isArray(data?.data?.endpoints) ? data.data.endpoints : null)
-        .catch(error => {
-            console.warn(LOG_PREFIX, 'Could not fetch endpoints for', model, error);
-            return null;
-        });
-
-    endpointCache.set(model, { at: Date.now(), promise });
-    const endpoints = await promise;
-    if (endpoints === null) {
-        endpointCache.delete(model);
+    let pending = pendingLookups.get(model);
+    if (!pending) {
+        pending = fetchModelEndpoints(model).finally(() => pendingLookups.delete(model));
+        pendingLookups.set(model, pending);
     }
-    return endpoints;
+
+    const endpoints = await pending;
+    if (endpoints) {
+        endpointCache.set(model, { at: Date.now(), endpoints });
+        return endpoints;
+    }
+    return cached?.endpoints ?? null;
 }
 
 /**
- * Picks the endpoints of a model that serve a tier, limited to the providers the user selected, if any.
+ * Picks the endpoints of a model that serve a tier. When providers are pinned, only their endpoints
+ * are used, in the order the providers were pinned.
  * @param {OpenRouterEndpoint[]} endpoints Model endpoints
  * @param {string} tier Service tier
- * @param {string[]} userProviders Providers selected in SillyTavern
+ * @param {string[]} userProviders Providers selected in SillyTavern, in order
  * @returns {string[]} Endpoint tags, e.g. ["openai/flex"]
  */
 function getTierTags(endpoints, tier, userProviders) {
-    const wanted = userProviders.map(p => String(p).toLowerCase());
-    const tags = endpoints
-        .filter(e => e?.service_tier === tier && typeof e.tag === 'string' && e.tag)
-        .filter(e => wanted.length === 0 || wanted.includes(String(e.provider_name).toLowerCase()))
-        .map(e => e.tag);
+    const tierEndpoints = endpoints.filter(e => e?.service_tier === tier && typeof e.tag === 'string' && e.tag);
+    const tags = userProviders.length === 0
+        ? tierEndpoints.map(e => e.tag)
+        : userProviders.flatMap(provider => tierEndpoints
+            .filter(e => String(e.provider_name).toLowerCase() === String(provider).toLowerCase())
+            .map(e => e.tag));
     return [...new Set(tags)];
 }
 
@@ -111,25 +141,33 @@ function getOfferedTiers(endpoints) {
  * @param {object} data Chat Completion request about to be sent
  */
 async function onChatCompletionSettingsReady(data) {
-    const settings = getSettings();
-    if (!settings.tier || data?.chat_completion_source !== 'openrouter') {
+    // Snapshot, so changing the settings while this request waits for the lookup only affects later requests
+    const { tier, fallback } = getSettings();
+    if (!tier || data?.chat_completion_source !== 'openrouter') {
         return;
     }
 
-    const endpoints = await getModelEndpoints(data.model);
+    const model = data.model;
+    const endpoints = await getModelEndpoints(model);
+    void updateStatus();
+
     if (!endpoints) {
-        console.debug(LOG_PREFIX, 'Endpoints unknown for', data.model, '- sending as is');
+        const message = `Couldn't check whether ${model} offers ${TIERS[tier]}, so this request uses normal routing.`;
+        console.warn(LOG_PREFIX, message);
+        if (!fallback) {
+            toastr.warning(message, 'OpenRouter Service Tier');
+        }
         return;
     }
 
     const userProviders = Array.isArray(data.provider) ? data.provider : [];
-    const tags = getTierTags(endpoints, settings.tier, userProviders);
+    const tags = getTierTags(endpoints, tier, userProviders);
     if (tags.length === 0) {
-        console.debug(LOG_PREFIX, `${data.model} has no ${TIERS[settings.tier]} endpoint - sending as is`);
+        console.debug(LOG_PREFIX, `${model} has no ${TIERS[tier]} endpoint - sending as is`);
         return;
     }
 
-    if (settings.fallback) {
+    if (fallback) {
         data.provider = [...new Set([...tags, ...userProviders])];
         if (userProviders.length === 0) {
             // No providers were pinned, so any provider is fine after the tier endpoints
@@ -140,7 +178,7 @@ async function onChatCompletionSettingsReady(data) {
         data.allow_fallbacks = false;
     }
 
-    console.info(LOG_PREFIX, `Routing ${data.model} via ${data.provider.join(', ')} (fallbacks: ${data.allow_fallbacks})`);
+    console.info(LOG_PREFIX, `Routing ${model} via ${data.provider.join(', ')} (fallbacks: ${data.allow_fallbacks})`);
 }
 
 /**
@@ -156,15 +194,23 @@ async function updateStatus() {
 
     const { chatCompletionSettings: oai, mainApi } = SillyTavern.getContext();
     const settings = getSettings();
-    const resetOptionLabels = () => {
+    const setOptionLabels = (/** @type {string[]|null} */ offered) => {
         for (const option of select.options) {
-            option.textContent = option.dataset.label ?? option.textContent;
+            const label = option.dataset.label ?? option.textContent;
+            option.textContent = offered && option.value && !offered.includes(option.value) ? `${label} (not offered by this model)` : label;
         }
     };
 
     if (mainApi !== 'openai' || oai?.chat_completion_source !== 'openrouter') {
-        resetOptionLabels();
+        setOptionLabels(null);
         status.textContent = 'Inactive: only applies to OpenRouter under Chat Completion.';
+        return;
+    }
+
+    // No lookups while Off: nothing is sent to OpenRouter's API until a tier is chosen
+    if (!settings.tier) {
+        setOptionLabels(null);
+        status.textContent = 'Off: requests use normal routing.';
         return;
     }
 
@@ -176,31 +222,28 @@ async function updateStatus() {
     }
 
     if (!endpoints) {
-        resetOptionLabels();
-        status.textContent = model ? `Could not check the tiers of ${model}. Requests are sent unchanged.` : 'No model selected.';
+        setOptionLabels(null);
+        status.textContent = model
+            ? `Couldn't check the tiers of ${model} right now. It will be checked again on the next message.`
+            : 'No model selected.';
         return;
     }
 
     const offered = getOfferedTiers(endpoints);
-    for (const option of select.options) {
-        const label = option.dataset.label ?? option.textContent;
-        option.textContent = option.value && !offered.includes(option.value) ? `${label} (not offered by this model)` : label;
-    }
+    setOptionLabels(offered);
 
     const offeredText = offered.length ? offered.map(t => TIERS[t]).join(', ') : 'standard only';
-    let usage = '';
-    if (settings.tier) {
-        const userProviders = Array.isArray(oai.openrouter_providers) ? oai.openrouter_providers : [];
-        const tags = getTierTags(endpoints, settings.tier, userProviders);
-        if (tags.length) {
-            usage = ` ${TIERS[settings.tier]} will be used via ${tags.join(', ')}.`;
-        } else if (offered.includes(settings.tier)) {
-            usage = ` ${TIERS[settings.tier]} is not offered by your selected providers, so requests are sent unchanged.`;
-        } else {
-            usage = ` Requests are sent unchanged.`;
-        }
+    const userProviders = Array.isArray(oai.openrouter_providers) ? oai.openrouter_providers : [];
+    const tags = getTierTags(endpoints, settings.tier, userProviders);
+    let usage;
+    if (tags.length) {
+        usage = `${TIERS[settings.tier]} will be used via ${tags.join(', ')}.`;
+    } else if (offered.includes(settings.tier)) {
+        usage = `${TIERS[settings.tier]} is not offered by your selected providers, so requests use normal routing.`;
+    } else {
+        usage = 'Requests use normal routing.';
     }
-    status.textContent = `${model} offers: ${offeredText}.${usage}`;
+    status.textContent = `${model} offers: ${offeredText}. ${usage}`;
 }
 
 function renderSettings() {
@@ -248,7 +291,7 @@ function renderSettings() {
     $('#or_service_tier_select').val(settings.tier).on('change', function () {
         settings.tier = String($(this).val());
         saveSettingsDebounced();
-        updateStatus();
+        void updateStatus();
     });
 
     $('#or_service_tier_fallback').prop('checked', settings.fallback).on('input', function () {
@@ -257,7 +300,7 @@ function renderSettings() {
     });
 
     // Provider selection changes which tier endpoints apply
-    $(document).on('change', '#openrouter_providers_chat', () => updateStatus());
+    $(document).on('change', '#openrouter_providers_chat', () => { void updateStatus(); });
 }
 
 (function init() {
@@ -266,11 +309,12 @@ function renderSettings() {
     renderSettings();
     eventSource.on(eventTypes.CHAT_COMPLETION_SETTINGS_READY, onChatCompletionSettingsReady);
 
+    // Listeners are awaited in turn, so status refreshes must not hold up the event
     for (const event of [eventTypes.CHATCOMPLETION_MODEL_CHANGED, eventTypes.CHATCOMPLETION_SOURCE_CHANGED, eventTypes.OAI_PRESET_CHANGED_AFTER, eventTypes.MAIN_API_CHANGED, eventTypes.APP_READY]) {
         if (event) {
-            eventSource.on(event, () => updateStatus());
+            eventSource.on(event, () => { void updateStatus(); });
         }
     }
 
-    updateStatus();
+    void updateStatus();
 })();
