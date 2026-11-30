@@ -11,6 +11,7 @@ const MODULE_NAME = 'openrouterServiceTier';
 const LOG_PREFIX = '[OpenRouter Service Tier]';
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const LOOKUP_TIMEOUT_MS = 5000;
+const FAILURE_RETRY_MS = 30 * 1000;
 
 const TIERS = Object.freeze({
     flex: 'Flex',
@@ -37,7 +38,39 @@ const DEFAULT_SETTINGS = Object.freeze({
 const endpointCache = new Map();
 /** @type {Map<string, Promise<OpenRouterEndpoint[]|null>>} */
 const pendingLookups = new Map();
+/** When the last lookup per model failed, so an outage isn't hit again right away. @type {Map<string, number>} */
+const failedLookups = new Map();
 let statusRequestId = 0;
+
+/**
+ * @typedef {object} LookupResult
+ * @property {OpenRouterEndpoint[]|null} endpoints Endpoints, or null if they were never fetched successfully
+ * @property {boolean} stale True if a refresh failed and these are the last known endpoints
+ */
+
+/**
+ * Checks whether a model value names a specific OpenRouter model.
+ * "Use OpenRouter website setting" is stored as "OR_Website" and sent as no model at all.
+ * @param {unknown} model Model value
+ * @returns {model is string} True for IDs like "openai/gpt-5-mini"
+ */
+function isSpecificModel(model) {
+    return typeof model === 'string' && model.includes('/');
+}
+
+/**
+ * Creates a signal that aborts after a delay, also on browsers without AbortSignal.timeout.
+ * @param {number} ms Delay in milliseconds
+ * @returns {AbortSignal} Signal
+ */
+function timeoutSignal(ms) {
+    if (typeof AbortSignal.timeout === 'function') {
+        return AbortSignal.timeout(ms);
+    }
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+}
 
 function getSettings() {
     const { extensionSettings } = SillyTavern.getContext();
@@ -65,7 +98,7 @@ async function fetchModelEndpoints(model) {
     try {
         const response = await fetch(`https://openrouter.ai/api/v1/models/${model}/endpoints`, {
             headers: { 'Accept': 'application/json' },
-            signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
+            signal: timeoutSignal(LOOKUP_TIMEOUT_MS),
         });
         if (!response.ok) {
             console.warn(LOG_PREFIX, `Endpoint lookup for ${model} failed: HTTP ${response.status}`);
@@ -81,32 +114,41 @@ async function fetchModelEndpoints(model) {
 
 /**
  * Gets the endpoints of an OpenRouter model, cached for a few minutes. If a refresh fails,
- * the last successful result is used, however old.
+ * the last successful result is returned, marked as stale. A failed lookup isn't retried
+ * for a short while.
  * @param {string} model OpenRouter model ID, e.g. "openai/gpt-5-mini"
- * @returns {Promise<OpenRouterEndpoint[]|null>} Endpoints, or null if they were never fetched successfully
+ * @returns {Promise<LookupResult>} Lookup result
  */
 async function getModelEndpoints(model) {
-    if (typeof model !== 'string' || !model.includes('/')) {
-        return null;
+    if (!isSpecificModel(model)) {
+        return { endpoints: null, stale: false };
     }
 
     const cached = endpointCache.get(model);
+    const lastKnown = () => ({ endpoints: cached?.endpoints ?? null, stale: Boolean(cached) });
+
     if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-        return cached.endpoints;
+        return { endpoints: cached.endpoints, stale: false };
     }
 
     let pending = pendingLookups.get(model);
     if (!pending) {
+        const failedAt = failedLookups.get(model);
+        if (failedAt && Date.now() - failedAt < FAILURE_RETRY_MS) {
+            return lastKnown();
+        }
         pending = fetchModelEndpoints(model).finally(() => pendingLookups.delete(model));
         pendingLookups.set(model, pending);
     }
 
     const endpoints = await pending;
     if (endpoints) {
+        failedLookups.delete(model);
         endpointCache.set(model, { at: Date.now(), endpoints });
-        return endpoints;
+        return { endpoints, stale: false };
     }
-    return cached?.endpoints ?? null;
+    failedLookups.set(model, Date.now());
+    return lastKnown();
 }
 
 /**
@@ -147,23 +189,35 @@ async function onChatCompletionSettingsReady(data) {
         return;
     }
 
-    const model = data.model;
-    const endpoints = await getModelEndpoints(model);
-    void updateStatus();
-
-    if (!endpoints) {
-        const message = `Couldn't check whether ${model} offers ${TIERS[tier]}, so this request uses normal routing.`;
+    const warn = (/** @type {string} */ message) => {
         console.warn(LOG_PREFIX, message);
         if (!fallback) {
             toastr.warning(message, 'OpenRouter Service Tier');
         }
+    };
+
+    const model = data.model;
+    if (!isSpecificModel(model)) {
+        warn(`${TIERS[tier]} needs a specific model, but "Use OpenRouter website setting" is selected, so this request uses normal routing.`);
+        return;
+    }
+
+    const { endpoints, stale } = await getModelEndpoints(model);
+    void updateStatus();
+
+    if (!endpoints) {
+        warn(`Couldn't check whether ${model} offers ${TIERS[tier]}, so this request uses normal routing.`);
         return;
     }
 
     const userProviders = Array.isArray(data.provider) ? data.provider : [];
     const tags = getTierTags(endpoints, tier, userProviders);
     if (tags.length === 0) {
-        console.debug(LOG_PREFIX, `${model} has no ${TIERS[tier]} endpoint - sending as is`);
+        if (stale) {
+            warn(`Couldn't refresh the endpoints of ${model}, and the last known ones have no usable ${TIERS[tier]} endpoint, so this request uses normal routing.`);
+        } else {
+            console.debug(LOG_PREFIX, `${model} has no ${TIERS[tier]} endpoint - sending as is`);
+        }
         return;
     }
 
@@ -215,17 +269,21 @@ async function updateStatus() {
     }
 
     const model = oai.openrouter_model;
-    status.textContent = `Checking ${model || 'model'}…`;
-    const endpoints = await getModelEndpoints(model);
+    if (!isSpecificModel(model)) {
+        setOptionLabels(null);
+        status.textContent = 'Choose a specific model to use a tier. "Use OpenRouter website setting" can\'t be checked, so requests use normal routing.';
+        return;
+    }
+
+    status.textContent = `Checking ${model}…`;
+    const { endpoints, stale } = await getModelEndpoints(model);
     if (requestId !== statusRequestId) {
         return;
     }
 
     if (!endpoints) {
         setOptionLabels(null);
-        status.textContent = model
-            ? `Couldn't check the tiers of ${model} right now. It will be checked again on the next message.`
-            : 'No model selected.';
+        status.textContent = `Couldn't check the tiers of ${model} right now. Requests use normal routing until a check succeeds; it's retried on later messages.`;
         return;
     }
 
@@ -243,7 +301,9 @@ async function updateStatus() {
     } else {
         usage = 'Requests use normal routing.';
     }
-    status.textContent = `${model} offers: ${offeredText}. ${usage}`;
+    status.textContent = stale
+        ? `Couldn't refresh ${model}; last known: offers ${offeredText}. ${usage}`
+        : `${model} offers: ${offeredText}. ${usage}`;
 }
 
 function renderSettings() {

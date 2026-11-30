@@ -24,14 +24,15 @@ The line under it shows which tiers the selected model offers, and which endpoin
 SillyTavern doesn't send `service_tier` for OpenRouter, so the extension uses the other way OpenRouter offers to pick a tier: it puts the tier endpoint (e.g. `openai/flex`, `google-ai-studio/priority`) at the front of the provider order, right before the request is sent.
 
 - The model's endpoints are read from OpenRouter's public `/models/{model}/endpoints` API, directly from your browser, and cached for 10 minutes. Nothing is looked up while the tier is set to Off.
-- If you pinned providers in SillyTavern's **Model Providers**, only tier endpoints from those providers are used, in the order you pinned them, followed by your providers.
+- If you pinned providers in SillyTavern's **Model Providers**, only tier endpoints from those providers are used, in the same order SillyTavern sends your providers, followed by your providers.
 - Only OpenRouter under Chat Completion is affected. Text Completion and other sources are left alone.
 
 OpenRouter bills each request by the tier that actually served it; you can check it on your OpenRouter activity page.
 
 ## Limitations
 
-- **Failed lookups.** If OpenRouter's endpoint API can't be reached (5 second timeout), the last known endpoints for the model are reused. If the model was never looked up successfully, the request is sent with normal routing; with fallback off, a warning pops up when that happens. An extension can't cancel a request, so it can't block it instead.
+- **Failed lookups.** If OpenRouter's endpoint API can't be reached (5 second timeout), the last known endpoints for the model are reused, and the panel says they couldn't be refreshed. A failed lookup is retried after 30 seconds. If the model was never looked up successfully, the request is sent with normal routing; with fallback off, a warning pops up when that happens. The extension warns and lets the request go rather than stopping the whole generation.
 - **Connection profiles used by other extensions.** Requests that extensions send through a Connection Manager profile skip the hook this extension uses, so they ignore the tier. Regular chat generations are covered.
 - **Private endpoints.** If your OpenRouter workspace has a private endpoint for the model, OpenRouter can still use it when the tier endpoint fails, even with fallback off.
-- **Server-side proxy.** The lookup goes from your browser to openrouter.ai, not through SillyTavern's server. If your browser can't reach openrouter.ai directly (for example, SillyTavern reaches it through `requestProxy`), the tier is never applied.
+- **Website model setting.** With "Use OpenRouter website setting" as the model, the model isn't known in SillyTavern, so no tier is applied. Choose a specific model.
+- **Server-side proxy.** The lookup goes from your browser to openrouter.ai, not through SillyTavern's server. If your browser can't reach openrouter.ai directly (for example, SillyTavern reaches it through `requestProxy`), the tier is only applied to models that were looked up successfully earlier in the session.
