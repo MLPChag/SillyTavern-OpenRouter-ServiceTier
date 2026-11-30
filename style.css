@@ -1,0 +1,11 @@
+.or-service-tier-settings .inline-drawer-content {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.or-service-tier-settings .or-service-tier-status {
+    display: block;
+    opacity: 0.85;
+    font-style: italic;
+}
